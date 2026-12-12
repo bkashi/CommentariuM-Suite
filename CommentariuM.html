@@ -6176,8 +6176,7 @@ async function showItemMenu(it, x, y, cell) {
         entries.push({ label: "Copy Shape  (Ctrl+C)", action: () => copyDrawShapes() });
         entries.push({ label: "Duplicate Shape  (Ctrl+D)", action: () => { copyDrawShapes(); pasteDrawShapes(); } });
         entries.push({ label: "Rotate Shape 90°  (R)", action: () => rotateDrawShapes(90) });
-        entries.push({ label: "Bring Shape to Front", action: () => shapesToFront(false) });
-        entries.push({ label: "Send Shape to Back", action: () => shapesToFront(true) });
+        entries.push({ label: "Order", sub: DRAW_ORDER_ENTRIES() });
         entries.push({ label: "Delete Shape", action: () => deleteDrawShapes() });
       }
       if (drawClipboard.shapes.length) entries.push({ label: "Paste Shape  (Ctrl+V)", action: () => pasteDrawShapes() });
@@ -6490,6 +6489,11 @@ const DRAW_FILL_COLORS = { black: [0,0,0], white: [1,1,1], red: [0.85,0.15,0.15]
                            orange: [0.95,0.55,0.10], gray: [0.55,0.57,0.60], yellow: [0.98,0.85,0.20] };
 const DRAW_FILL_LABELS = { outline: "Same as Outline", black: "Black", white: "White", red: "Red", blue: "Blue", green: "Green",
                            orange: "Orange", gray: "Gray", yellow: "Yellow" };
+const DRAW_PATTERNS = [["solid", "■ Solid"], ["hatch", "▨ 45° Hatching"], ["hatch2", "▧ 45° Hatching (other way)"],
+                       ["cross", "▩ Cross-Hatching"], ["vert", "▥ Vertical Lines"], ["horiz", "▤ Horizontal Lines"],
+                       ["grid", "▦ Grid"], ["dots", "⠿ Dots"]];
+const drawPatternKey = v => DRAW_PATTERNS.some(p => p[0] === v) ? v : "solid";
+const DRAW_PATTERN_STEP = 7;   // spacing of hatch lines / dots, in drawing units (anchored to the drawing's corner)
 const DRAW_TEXT_FONT = `${(11 * PT).toFixed(2)}px ${UI_FONT}`;
 const DRAW_IMAGE_MAX_PX = 1600, TRANSPARENT_TOL = 24;
 const drawFillKey = v => v === true ? "outline" : (v === "outline" || DRAW_FILL_COLORS[v]) ? v : false;
@@ -6498,7 +6502,7 @@ const drawColorRgb = (name, th) => DRAW_COLORS[name] || th.text;
 const drawBgRgb = th => th.drawing_bg || ((th.text[0] + th.text[1] + th.text[2]) / 3 > 0.5 ? [0, 0, 0] : [1, 1, 1]);   // white on light paper and in print
 const drawWidthKey = w => DRAW_WIDTHS.reduce((a, b) => Math.abs(b[2] - w) < Math.abs(a[2] - w) ? b : a)[0];
 const clone = o => JSON.parse(JSON.stringify(o));
-let drawEd = null;   // drawing being edited: { id, shapes, tool, color, fill, fillLight, width, head, sel, op, … }
+let drawEd = null;   // drawing being edited: { id, shapes, tool, color, fill, fillLight, pattern, width, head, sel, op, … }
 let drawClipboard = { shapes: [], pastes: 0 };
 
 // ---- geometry (same as the desktop) ----
@@ -6687,28 +6691,48 @@ function pictureImage(png, transparent) {
 }
 
 // ---- drawing shapes ----
+function drawFillPattern(ctx, pat, box, col) {   // hatching / grid / dots over box (the caller clips to the shape)
+  const S = DRAW_PATTERN_STEP, [x0, y0, x1, y1] = box;
+  const a0 = Math.floor(x0 / S) * S, b0 = Math.floor(y0 / S) * S;   // on a fixed lattice: neighbouring shapes line up
+  ctx.strokeStyle = ctx.fillStyle = col; ctx.lineWidth = 0.8; ctx.lineCap = "butt"; ctx.setLineDash([]);
+  ctx.beginPath();
+  if (pat === "dots") {
+    for (let y = b0 + S / 2; y < y1 + S; y += S) for (let x = a0 + S / 2; x < x1 + S; x += S) { ctx.moveTo(x + 0.9, y); ctx.arc(x, y, 0.9, 0, 2 * Math.PI); }
+    ctx.fill(); return;
+  }
+  const vert = pat === "vert" || pat === "grid", horiz = pat === "horiz" || pat === "grid";
+  const up = pat === "hatch" || pat === "cross", down = pat === "hatch2" || pat === "cross";
+  if (vert) for (let x = a0; x <= x1; x += S) { ctx.moveTo(x, y0); ctx.lineTo(x, y1); }
+  if (horiz) for (let y = b0; y <= y1; y += S) { ctx.moveTo(x0, y); ctx.lineTo(x1, y); }
+  const D = S * Math.SQRT2;   // 45° lines with the same perpendicular spacing as the straight ones
+  if (up) for (let c = Math.floor((x0 + y0) / D) * D; c <= x1 + y1; c += D) { ctx.moveTo(c - y0, y0); ctx.lineTo(c - y1, y1); }        // x + y = c  (╱)
+  if (down) for (let c = Math.floor((x0 - y1) / D) * D; c <= x1 - y0; c += D) { ctx.moveTo(c + y0, y0); ctx.lineTo(c + y1, y1); }      // x − y = c  (╲)
+  ctx.stroke();
+}
 function drawShape(ctx, s, th) {
   const col = rgb(drawColorRgb(s.color || "auto", th)), lw = +(s.width ?? 1.6), t = s.type;
   ctx.save();
   ctx.lineWidth = lw; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.setLineDash([]);
   ctx.strokeStyle = col; ctx.fillStyle = col;
-  const fillAndOutline = () => {
+  const fillAndOutline = path => {
     const fk = drawFillKey(s.fill);
     if (fk) {
-      const f = fk === "outline" ? drawColorRgb(s.color || "auto", th) : DRAW_FILL_COLORS[fk];
-      ctx.fillStyle = `rgba(${f.map(v => Math.round(v * 255)).join(",")},${drawFillLight(s) ? 0.22 : 1})`;
-      ctx.fill();
+      const f = fk === "outline" ? drawColorRgb(s.color || "auto", th) : DRAW_FILL_COLORS[fk], pat = drawPatternKey(s.pattern);
+      const fc = a => `rgba(${f.map(v => Math.round(v * 255)).join(",")},${a})`;
+      if (pat === "solid") { ctx.fillStyle = fc(drawFillLight(s) ? 0.22 : 1); ctx.fill(path); }
+      else { ctx.save(); ctx.clip(path); drawFillPattern(ctx, pat, dBBox(s), fc(drawFillLight(s) ? 0.4 : 1)); ctx.restore(); }
     }
-    if (s.color !== "none") ctx.stroke();
+    if (s.color !== "none") ctx.stroke(path);
   };
   ctx.beginPath();
   if (t === "rect" || t === "ellipse") {
-    const [x0, y0, x1, y1] = dBBox(s), w = Math.max(1, x1 - x0), h = Math.max(1, y1 - y0);
-    if (t === "rect") ctx.rect(x0, y0, w, h); else ctx.ellipse(x0 + w / 2, y0 + h / 2, w / 2, h / 2, 0, 0, 2 * Math.PI);
-    fillAndOutline();
+    const [x0, y0, x1, y1] = dBBox(s), w = Math.max(1, x1 - x0), h = Math.max(1, y1 - y0), path = new Path2D();
+    if (t === "rect") path.rect(x0, y0, w, h); else path.ellipse(x0 + w / 2, y0 + h / 2, w / 2, h / 2, 0, 0, 2 * Math.PI);
+    fillAndOutline(path);
   } else if (t === "triangle") {
-    trianglePts(s).forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.closePath();
-    fillAndOutline();
+    const path = new Path2D();
+    trianglePts(s).forEach((p, i) => i ? path.lineTo(...p) : path.moveTo(...p)); path.closePath();
+    fillAndOutline(path);
   } else if (t === "arc") {
     arcPts(s).forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.stroke();
   } else if (DRAW_LINE_TYPES.includes(t)) {
@@ -6832,7 +6856,7 @@ function startDrawEdit(it) {
   endEdit(true); finishDrawEdit();
   pushUndo();
   drawEd = { id: it.id, shapes: clone(it.shapes || []).map(normalizeShape), background: !!it.background, tool: "select",
-             color: "auto", fill: false, fillLight: false, width: 1.8, head: "filled", sel: [], op: null, changed: false };
+             color: "auto", fill: false, fillLight: false, pattern: "solid", width: 1.8, head: "filled", sel: [], op: null, changed: false };
   state.sel = it.id; state.multi = []; state.cursor = null;
   relayoutAll();
   buildStrip();
@@ -6856,7 +6880,7 @@ function drawPoint(ev, it) {   // mouse position in drawing coordinates (clamped
 }
 function takeShapeStyle(s) {
   drawEd.color = s.color || "auto";
-  if (DRAW_FILLABLE.includes(s.type)) { drawEd.fill = drawFillKey(s.fill); drawEd.fillLight = drawFillLight(s); }
+  if (DRAW_FILLABLE.includes(s.type)) { drawEd.fill = drawFillKey(s.fill); drawEd.fillLight = drawFillLight(s); drawEd.pattern = drawPatternKey(s.pattern); }
   drawEd.width = +(s.width ?? 1.6);
   if (s.type === "arrow" || s.type === "arrow2") drawEd.head = s.head || "filled";
 }
@@ -6887,6 +6911,7 @@ function drawMouseDown(ev, it, ax, ay) {
   const shape = { type: d.tool, x1: ax, y1: ay, x2: ax, y2: ay, color: d.color,
                   fill: DRAW_FILLABLE.includes(d.tool) ? d.fill : false, fill_light: DRAW_FILLABLE.includes(d.tool) ? d.fillLight : false,
                   width: d.width };
+  if (DRAW_FILLABLE.includes(d.tool) && d.pattern !== "solid") shape.pattern = d.pattern;
   if (d.tool === "arrow" || d.tool === "arrow2") shape.head = d.head;
   if (d.tool === "triangle") triangleFromDrag(shape, ax, ay, ax, ay);
   if (d.tool === "arc") shape.angle = 90;
@@ -7020,12 +7045,36 @@ function pasteDrawShapes() {
   for (const s of group) { shiftShape(s, dx, dy); drawEd.shapes.push(s); }
   setDrawSel([...Array(group.length).keys()].map(k => first + k)); drawEd.tool = "select"; buildStrip(); syncDrawing();
 }
-function shapesToFront(back) {
+function shapesToFront(back) {   // Bring to Front / Send to Back (the selection keeps its own order)
   const sel = drawSelected(); if (!sel.length) return;
   const moved = sel.map(i => drawEd.shapes[i]), rest = drawEd.shapes.filter((_, i) => !sel.includes(i));
   drawEd.shapes = back ? [...moved, ...rest] : [...rest, ...moved];
   setDrawSel(back ? moved.map((_, k) => k) : moved.map((_, k) => rest.length + k)); syncDrawing();
 }
+function shapesStep(back) {   // Bring Forward / Send Backward: past the next shape that overlaps (as PowerPoint)
+  const sel = drawSelected(); if (!sel.length) return;
+  const list = drawEd.shapes.slice(), picked = new Set(sel.map(i => list[i]));
+  const overlap = (a, b) => { const p = dBBox(a), q = dBBox(b); return p[0] <= q[2] && q[0] <= p[2] && p[1] <= q[3] && q[1] <= p[3]; };
+  const order = (back ? sel.slice() : sel.slice().reverse()).map(i => list[i]);   // the one nearest the end it moves to goes first
+  for (const s of order) {
+    const i = list.indexOf(s), dir = back ? -1 : 1;
+    let j = -1;
+    for (let k = i + dir; k >= 0 && k < list.length; k += dir) {
+      if (picked.has(list[k])) break;               // don't jump over another selected shape
+      if (overlap(s, list[k])) { j = k; break; }
+    }
+    if (j < 0) { const k = i + dir; if (k >= 0 && k < list.length && !picked.has(list[k])) j = k; }   // nothing overlaps: one step
+    if (j < 0) continue;
+    list.splice(i, 1); list.splice(j, 0, s);
+  }
+  drawEd.shapes = list;
+  setDrawSel([...picked].map(s => list.indexOf(s))); syncDrawing();
+}
+const DRAW_ORDER_ENTRIES = () => [
+  { label: "Bring to Front", key: "Ctrl+Shift+]", action: () => shapesToFront(false) },
+  { label: "Bring Forward", key: "Ctrl+]", action: () => shapesStep(false) },
+  { label: "Send Backward", key: "Ctrl+[", action: () => shapesStep(true) },
+  { label: "Send to Back", key: "Ctrl+Shift+[", action: () => shapesToFront(true) }];
 function addPictureToDrawing(png64, w, h) {   // fit inside 70 % of the drawing, never enlarged
   const it = drawItemOf(); if (!it) return;
   const f = Math.min(1, 0.7 * it.width / w, 0.7 * it.height / h), dw = w * f, dh = h * f;
@@ -7053,6 +7102,11 @@ function drawKey(e) {   // keyboard while drawing; returns true when handled
     if (kl === "x") { if (copyDrawShapes()) { drawClipboard.pastes = -1; deleteDrawShapes(); } return true; }
     if (kl === "d") { if (copyDrawShapes()) pasteDrawShapes(); return true; }
     if (kl === "a") { d.tool = "select"; setDrawSel(d.shapes.map((_, i) => i)); buildStrip(); drawAll(); return true; }
+    if (e.code === "BracketRight" || e.code === "BracketLeft") {   // z-order, PowerPoint keys
+      const back = e.code === "BracketLeft";
+      if (e.shiftKey) shapesToFront(back); else shapesStep(back);
+      return true;
+    }
     return false;   // Ctrl+V comes as a paste event; Ctrl+Z/S/O/P are handled by the page
   }
   if (k === "Delete" || k === "Backspace") { deleteDrawShapes(); return true; }
@@ -7118,7 +7172,7 @@ function buildStrip() {
   const b = (key, label, on) => `<button data-k="${key}" class="${on ? "on" : ""}">${label}</button>`;
   st.innerHTML = b("dd:line", "Line ▾", DRAW_LINE_TYPES.includes(d.tool)) + b("dd:shape", "Shape ▾", shapeTool) +
     b("dd:color", swatch(oc) + "Outline ▾") + b("dd:fill", swatch(fc, d.fillLight ? 0.3 : 1) + "Fill ▾") +
-    b("dd:width", "Thickness ▾") + b("background", (d.background ? "▣" : "▢") + " Background", d.background) +
+    b("dd:width", "Thickness ▾") + b("dd:order", "Order ▾") + b("background", (d.background ? "▣" : "▢") + " Background", d.background) +
     `<span style="flex:1"></span>` + b("done", "Done");
   st.querySelectorAll("button").forEach(btn => btn.onclick = () => stripClick(btn.dataset.k, btn));
   st.style.display = "flex";
@@ -7143,7 +7197,8 @@ function stripClick(key, btn) {
   const apply = props => {
     for (const i of sel) {
       const sh = d.shapes[i], u = Object.assign({}, props);
-      if (!DRAW_FILLABLE.includes(sh.type)) { delete u.fill; delete u.fill_light; }
+      if (!DRAW_FILLABLE.includes(sh.type)) { delete u.fill; delete u.fill_light; delete u.pattern; }
+      if (u.pattern === "solid") { delete u.pattern; delete sh.pattern; }
       if ("head" in u && sh.type !== "arrow" && sh.type !== "arrow2") delete u.head;
       Object.assign(sh, u);
     }
@@ -7171,7 +7226,8 @@ function stripClick(key, btn) {
                                               action: () => { d.color = k; apply({ color: k }); } }))]);
   } else if (key === "dd:fill") {
     const s1 = sel.length === 1 ? d.shapes[sel[0]] : null;
-    const [cf, cl] = s1 && DRAW_FILLABLE.includes(s1.type) ? [drawFillKey(s1.fill), drawFillLight(s1)] : [drawFillKey(d.fill), d.fillLight];
+    const [cf, cl, cp] = s1 && DRAW_FILLABLE.includes(s1.type) ? [drawFillKey(s1.fill), drawFillLight(s1), drawPatternKey(s1.pattern)]
+                                                               : [drawFillKey(d.fill), d.fillLight, d.pattern];
     const th = THEMES[state.theme];
     menuAt(r.left, r.bottom + 2, [{ label: "Fill (rectangle, ellipse, triangle)", head: true },
       { label: mark(cf === false) + "No Fill", action: () => { d.fill = false; d.fillLight = false; apply({ fill: false, fill_light: false }); } },
@@ -7181,7 +7237,16 @@ function stripClick(key, btn) {
       { label: (cl ? "☑ " : "☐ ") + "Light (see-through tint)", action: () => {
           d.fillLight = !cl; if (d.fill === false) d.fill = "outline";
           for (const i of sel) { const sh = d.shapes[i]; if (DRAW_FILLABLE.includes(sh.type)) { if (!drawFillKey(sh.fill) || sh.fill === true) sh.fill = "outline"; sh.fill_light = d.fillLight; } }
-          buildStrip(); if (sel.length) syncDrawing(); else drawAll(); } }]);
+          buildStrip(); if (sel.length) syncDrawing(); else drawAll(); } },
+      { label: "Pattern (in the fill colour)", head: true },
+      ...DRAW_PATTERNS.map(([k, l]) => ({ label: mark(cf !== false && cp === k) + l, action: () => {
+          d.pattern = k; if (d.fill === false) d.fill = "outline";
+          // shapes without a fill get one (same colour as their outline) so the pattern shows
+          for (const i of sel) { const sh = d.shapes[i]; if (DRAW_FILLABLE.includes(sh.type) && !drawFillKey(sh.fill)) sh.fill = "outline"; }
+          apply({ pattern: k }); } }))]);
+  } else if (key === "dd:order") {
+    if (!sel.length) { msg("Select a shape first, then choose its order (front / back)"); return; }
+    menuAt(r.left, r.bottom + 2, DRAW_ORDER_ENTRIES());
   } else if (key === "dd:width") {
     const cur = drawWidthKey(d.width);
     menuAt(r.left, r.bottom + 2, DRAW_WIDTHS.map(([k, l, w]) => ({ label: mark(cur === k) + l, action: () => { d.width = w; apply({ width: w }); } })));
@@ -8202,7 +8267,8 @@ window.CM = { state, call: (...a) => call(...a), get web() { return web; }, get 
               get drawEd() { return drawEd; }, startDrawEdit, finishDrawEdit, dBBox, selIds, setSelection, copySheet,
               pasteSheet, get sheetClip() { return sheetClip; }, setTextStyle, toggleTextFormat, pasteOnSheet, jumpTo,
               get tblEd() { return tblEd; }, startTableEdit, finishTableEdit, openTableDialog, tHitCell, tCellRect, cursorLineKey,
-              get mathEd() { return mathEd; }, alignSelected, nudgeSelected, closeTool, saveFile, openCurveFit };
+              get mathEd() { return mathEd; }, alignSelected, nudgeSelected, closeTool, saveFile, openCurveFit,
+              shapesStep, shapesToFront, stripClick, setDrawSel: i => setDrawSel(i) };
 boot();
 </script>
 </body>
