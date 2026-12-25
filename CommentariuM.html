@@ -392,6 +392,10 @@
         converts: <code>E = P*t = 'kWh</code></li>
     <li>Greek by name + Space: <code>rho</code>, <code>Delta</code>. <code>sum</code>, <code>int</code> too.
         Paste text like <code>x^2/2</code> with Ctrl+V.</li>
+    <li>Piecewise: <code>if</code> + Space draws a brace with <i>value</i> if <i>condition</i> rows; the first true one counts.
+        <b>Tab</b> = next field, <b>Shift+Enter</b> = another case, last condition left empty = otherwise. Conditions take
+        <code>&lt; &gt; &lt;= &gt;= = !=</code> and the words <code>and</code>, <code>or</code>, <code>not</code> (+ Space).
+        As pasted text: <code>if(x&lt;0, -x, x)</code>.</li>
     <li>Equations use <code>==</code>; right-click one to <b>Solve for</b> a variable.</li>
     <li>Right-click a math box → <b>Number Equation</b>: it is centred on its line with (1), (2) … at the right margin,
         numbered down the sheet.</li>
@@ -436,6 +440,7 @@ const err = (type, msg) => new PyError(type, msg);
 const isArithErr = e => e instanceof PyError && (e.pyType === "ZeroDivisionError" || e.pyType === "OverflowError");
 const isValueErr = e => e instanceof PyError && e.pyType === "ValueError";
 const isUnitErr = e => e instanceof PyError && e.pyType === "UnitError";
+const isCaseErr = e => e instanceof PyError && e.pyType === "CaseError";   // piecewise: no condition holds
 const unitErr = msg => new PyError("UnitError", msg);
 const solveErr = msg => new PyError("SolveError", msg);
 
@@ -1028,7 +1033,7 @@ function formatNumber(val, decimals = null) {
 // app generates; the safety whitelist of _safe_compile is kept).
 // ============================================================================
 
-const SAFE_PRIVATE_NAMES = new Set(["_U", "_smath_sum", "_smath_int", "_I", "_N", "_e_coef"]);
+const SAFE_PRIVATE_NAMES = new Set(["_U", "_smath_sum", "_smath_int", "_no_case", "_I", "_N", "_e_coef"]);
 const PY_KEYWORDS = new Set(["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
   "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
   "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"]);
@@ -1469,7 +1474,7 @@ class MathSeq { constructor(parent = null) { this.parent = parent; this.items = 
 class CharNode {
   constructor(text) { this.text = text; }
   slots() { return []; }
-  isOperator() { return ["+", "-", "·", ":=", "=", "==", "<", ">", "≤", "≥", "≠", ","].includes(this.text); }
+  isOperator() { return ["+", "-", "·", ":=", "=", "==", "<", ">", "≤", "≥", "≠", ",", "∧", "∨"].includes(this.text); }
 }
 class UnitNode { constructor(name = "") { this.name = name; } slots() { return []; } }
 const own = (node, seq) => { const s = seq || new MathSeq(); s.parent = node; return s; };
@@ -1488,6 +1493,12 @@ class SumNode {
 class IntNode {
   constructor(lower, upper, body, v) { this.lower = own(this, lower); this.upper = own(this, upper); this.body = own(this, body); this.var = own(this, v); }
   slots() { return [this.lower, this.upper, this.body, this.var]; }
+}
+// piecewise definition: rows of (value, condition), the first row whose condition holds counts;
+// an empty condition on the last row means "otherwise"
+class CasesNode {
+  constructor(rows) { this.rows = rows.map(([v, c]) => [own(this, v), own(this, c)]); }
+  slots() { return this.rows.flat(); }
 }
 const isChar = (n, t) => n instanceof CharNode && (t === undefined || n.text === t);
 
@@ -1524,10 +1535,10 @@ function seqToPy(seq, env = null, isLhs = false) {
       const prev = items[i - 1];
       const prevIsVal = (prev instanceof CharNode && (tokIsAlnum(prev.text) || GREEK_VALUES.has(prev.text)))
         || prev instanceof ParenNode || prev instanceof FracNode || prev instanceof SqrtNode || prev instanceof SupNode
-        || prev instanceof SubNode || prev instanceof UnitNode;
+        || prev instanceof SubNode || prev instanceof UnitNode || prev instanceof CasesNode;
       const currIsVal = (node instanceof CharNode && (tokIsLetter(node.text) || GREEK_VALUES.has(node.text)))
         || node instanceof ParenNode || node instanceof FracNode || node instanceof SqrtNode || node instanceof SumNode
-        || node instanceof IntNode || node instanceof UnitNode;
+        || node instanceof IntNode || node instanceof UnitNode || node instanceof CasesNode;
       if (prevIsVal && currIsVal) {
         if (node instanceof ParenNode && (prev instanceof CharNode || prev instanceof SubNode)) {
           let k = i - 1;
@@ -1558,6 +1569,9 @@ function seqToPy(seq, env = null, isLhs = false) {
       else if (t === "≤") parts.push("<=");
       else if (t === "≥") parts.push(">=");
       else if (t === "≠") parts.push("!=");
+      else if (t === "∧") parts.push(" and ");
+      else if (t === "∨") parts.push(" or ");
+      else if (t === "¬") parts.push(" not ");
       else if (tokHasDot(t)) parts.push(nfkc(t));
       else parts.push(t);
     } else if (node instanceof SubNode) parts.push("_" + seqToPy(node.sub, env).trim());
@@ -1578,6 +1592,16 @@ function seqToPy(seq, env = null, isLhs = false) {
       const low = seqToPy(node.lower, env).trim(), up = seqToPy(node.upper, env).trim(), body = seqToPy(node.body, env);
       const v = seqToPy(node.var, env).trim() || "x";
       parts.push(`_smath_int(lambda ${v}: (${body}), ${low}, ${up})`);
+    } else if (node instanceof CasesNode) {   // an empty slot gives "?", a syntax error (not an empty tuple)
+      const last = node.rows.length - 1;
+      let otherwise = false;
+      const txt = node.rows.map(([v, c], k) => {
+        const val = `(${seqToPy(v, env).trim() || "?"})`;
+        if (k === last && !c.items.length) { otherwise = true; return val; }
+        const cond = withItems(c.items.map(it => (isChar(it, "=") ? new CharNode("==") : it)));
+        return `${val} if (${seqToPy(cond, env).trim() || "?"}) else `;
+      });
+      parts.push(`(${txt.join("")}${otherwise ? "" : "_no_case()"})`);
     }
   }
   return parts.join("");
@@ -1614,6 +1638,7 @@ function serializeSeq(seq) {
     if (it instanceof ParenNode) return { t: "paren", in: serializeSeq(it.inner) };
     if (it instanceof SumNode) return { t: "sum", low: serializeSeq(it.lower), up: serializeSeq(it.upper), body: serializeSeq(it.body) };
     if (it instanceof IntNode) return { t: "int", low: serializeSeq(it.lower), up: serializeSeq(it.upper), body: serializeSeq(it.body), var: serializeSeq(it.var) };
+    if (it instanceof CasesNode) return { t: "cases", rows: it.rows.map(([v, c]) => ({ v: serializeSeq(v), c: serializeSeq(c) })) };
     return null;
   }).filter(x => x !== null);
 }
@@ -1632,6 +1657,7 @@ function deserializeSeq(data, parent = null) {
       case "paren": seq.items.push(new ParenNode(deserializeSeq(g("in")))); break;
       case "sum": seq.items.push(new SumNode(deserializeSeq(g("low")), deserializeSeq(g("up")), deserializeSeq(g("body")))); break;
       case "int": seq.items.push(new IntNode(deserializeSeq(g("low")), deserializeSeq(g("up")), deserializeSeq(g("body")), deserializeSeq(g("var")))); break;
+      case "cases": seq.items.push(new CasesNode(g("rows").map(r => [deserializeSeq(r.v), deserializeSeq(r.c)]))); break;
     }
   }
   return seq;
@@ -1666,6 +1692,8 @@ function normalizeSeqAst(seq) {
 
 function formatSymbolicRhs(rhs, args, env, decimals = null) {
   const units = [];
+  if (rhs.includes(") if (")) rhs = rhs.replace(/ else _no_case\(\)/g, "").replace(/ else \(/g, "; (")
+    .replace(/<=/g, "≤").replace(/>=/g, "≥").replace(/!=/g, "≠").replace(/==/g, "=");
   let disp = rhs.replace(/_U\['([^']*)'\]/g, (m, u) => { units.push(u); return `\x00${units.length - 1}\x00`; });
   disp = disp.replace(/\*\*/g, "^").replace(/\*/g, "·");
   disp = disp.replace(/\^\(([A-Za-z0-9_]+)\)/g, "^$1");
@@ -1723,6 +1751,7 @@ function seqToPlainText(seq) {
     else if (it instanceof ParenNode) out.push(`(${seqToPlainText(it.inner)})`);
     else if (it instanceof SumNode) out.push("∑…");
     else if (it instanceof IntNode) out.push("∫…");
+    else if (it instanceof CasesNode) out.push("{…");
   }
   return out.join("").split(/[ \t\n\r\f\v]+/).filter(Boolean).join(" ");
 }
@@ -1783,7 +1812,7 @@ function evaluateBoxAst(root, env, isEditing = false, decimals = null) {
         const args = body.slice(p + 1).split(",").map(a => a.trim()).filter(Boolean);
         const fnObj = safeEval(`lambda ${args.join(", ")}: (${rhsStr})`, env);
         try { pyCall(fnObj, args.map(() => 1.0)); }
-        catch (e) { if (!(isArithErr(e) || isValueErr(e) || isUnitErr(e))) throw e; }
+        catch (e) { if (!(isArithErr(e) || isValueErr(e) || isUnitErr(e) || isCaseErr(e))) throw e; }
         env.set(fnName, fnObj);
         sheetFuncDefs.set(fnName, [args, rhsStr]);
         if (!sheetFuncs.includes(fnName)) sheetFuncs.push(fnName);
@@ -1813,7 +1842,7 @@ function evaluateBoxAst(root, env, isEditing = false, decimals = null) {
       }
     }
   } catch (e) {
-    if (isUnitErr(e)) { if (wantsEval) return [`? ${e.message}`, true]; }
+    if (isUnitErr(e) || isCaseErr(e)) { if (wantsEval) return [`? ${e.message}`, true]; }
     else if (wantsEval) return ["?", true];
   }
   return [null, false];
@@ -2185,6 +2214,7 @@ function sheetBaseEnv() {
       abs: (...a) => { nargs("abs", a, 1, 1); return pyAbs(a[0]); },
       _U: UNIT_VALUES, pi: Math.PI, e: Math.E, inf: Infinity,
       _smath_sum: smathSum, _smath_int: smathInt,
+      _no_case: () => { throw err("CaseError", "no condition is true"); },
     }));
     for (const [k, v] of Object.entries(TABLE_SHEET_FUNCS)) env.set(k, v);
     for (const [k, v] of Object.entries(fluidSheetFuncsWithUnits())) env.set(k, v);
@@ -2551,6 +2581,11 @@ function Seval(e, values = new Map()) {
 // ---- Python expression text -> expression ----
 const SOLVE_FAIL = "This equation uses something the solver can't handle (tables, comparisons, …).";
 const S_FUNCS = new Set(["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "sqrt", "exp", "abs", "ln", "log"]);
+const Scall = (name, fn, a) => ({ t: "call", name, fn, a });
+const S_CMP = { "<": (a, b) => +(a < b), ">": (a, b) => +(a > b), "<=": (a, b) => +(a <= b), ">=": (a, b) => +(a >= b),
+  "==": (a, b) => +(a === b), "!=": (a, b) => +(a !== b) };
+const S_LOGIC = { and: (a, b) => +(!!a && !!b), or: (a, b) => +(!!a || !!b), not: a => +!a };
+const S_NOCASE = Scall("_no_case", () => NaN, []);
 const CEL_SI = { t: "celsiusSI" };
 let _dummyN = 0;
 function pyToSym(pyStr, funcDefs, env = null, depth = 0, eSymbol = false) {
@@ -2591,6 +2626,7 @@ function symFromAst(n, ctx, powBase = false) {
       const a = plain(conv(n.e));
       if (n.op === "-") return Sneg(a);
       if (n.op === "+") return a;
+      if (n.op === "not") return Scall("not", S_LOGIC.not, [a]);
       return fail();
     }
     case "bin": {
@@ -2612,6 +2648,13 @@ function symFromAst(n, ctx, powBase = false) {
       }
       return fail();
     }
+    case "cmp": {   // comparisons and piecewise definitions are evaluated numerically (1 / 0)
+      const ps = n.parts.map(x => plain(conv(x)));
+      const cs = n.ops.map((op, i) => (hasOwn(S_CMP, op) ? Scall(op, S_CMP[op], [ps[i], ps[i + 1]]) : fail()));
+      return cs.reduce((a, b) => Scall("and", S_LOGIC.and, [a, b]));
+    }
+    case "and": case "or": return Scall(n.k, S_LOGIC[n.k], [plain(conv(n.a)), plain(conv(n.b))]);
+    case "ifexp": return Scall("if", (c, a, b) => (c ? a : b), [n.cond, n.a, n.b].map(x => plain(conv(x))));
     case "subscr": {
       const obj = conv(n.e);
       if (obj.t !== "unitTable" || n.idx.k !== "str") return fail();
@@ -2622,6 +2665,7 @@ function symFromAst(n, ctx, powBase = false) {
     case "call": {
       if (n.f.k !== "name" || n.kwargs.length) return fail();
       const name = n.f.id;
+      if (name === "_no_case") return S_NOCASE;
       if (name === "_smath_sum" || name === "_smath_int") {
         if (n.args.length !== 3 || n.args[0].k !== "lambda" || n.args[0].params.length !== 1) return fail();
         const lam = n.args[0];
@@ -2985,6 +3029,19 @@ function symToNodes(expr) {
       const name = e.name === "log10" ? "log" : e.name;
       return [...chars(name), ...paren(conv(e.a[0]))];
     }
+    if (e.t === "call" && e.name === "if") {
+      const rows = [];
+      let r = e;
+      for (; r.t === "call" && r.name === "if"; r = r.a[2]) rows.push([seqOf(conv(r.a[1])), seqOf(conv(r.a[0]))]);
+      if (r !== S_NOCASE) rows.push([seqOf(conv(r)), new MathSeq()]);
+      return [new CasesNode(rows)];
+    }
+    if (e.t === "call" && (hasOwn(S_CMP, e.name) || e.name === "and" || e.name === "or")) {
+      const op = { "<=": "≤", ">=": "≥", "!=": "≠", and: "∧", or: "∨" }[e.name] || e.name;
+      const side = x => (e.name === "and" && x.t === "call" && x.name === "or" ? paren(conv(x)) : conv(x));
+      return [...side(e.a[0]), new CharNode(op), ...side(e.a[1])];
+    }
+    if (e.t === "call" && e.name === "not") return [new CharNode("¬"), ...paren(conv(e.a[0]))];
     if (e.t === "call") {
       const args = [];
       e.a.forEach((a, i) => { if (i) args.push(new CharNode(",")); args.push(...conv(a)); });
@@ -3379,6 +3436,7 @@ function markUnits(nodes) {
     if (n.t === "unit") n.k = !!n.v && unitIsKnown(n.v);
     for (const key of ["num", "den", "exp", "sub", "rad", "deg", "in", "low", "up", "body", "var"])
       if (Array.isArray(n[key])) markUnits(n[key]);
+    if (n.t === "cases") for (const r of n.rows) { markUnits(r.v); markUnits(r.c); }
   }
   return nodes;
 }
@@ -3884,6 +3942,20 @@ function textToNodes(text) {
     if (peek() === "-") { pos++; return [{ t: "char", v: "-" }, ...group()]; }
     return operand();
   };
+  const casesGroup = () => {   // if(condition, value, condition, value, …, otherwise)
+    const parts = [[]];
+    let depth = 0;
+    for (const n of group()) {
+      if (n.t === "char" && n.v === "[") depth++;
+      if (n.t === "char" && n.v === "]") depth--;
+      if (n.t === "char" && n.v === "," && !depth) parts.push([]); else parts[parts.length - 1].push(n);
+    }
+    if (parts.length < 2 || parts.some(p => !p.length)) throw new ParseErr("write if(condition, value, otherwise)");
+    const rows = [];
+    for (let i = 0; i + 1 < parts.length; i += 2) rows.push({ v: parts[i + 1], c: parts[i] });
+    if (parts.length % 2) rows.push({ v: parts[parts.length - 1], c: [] });
+    return { t: "cases", rows };
+  };
   const operand = () => {
     skipWs();
     const c = peek();
@@ -3898,7 +3970,8 @@ function textToNodes(text) {
       out.push({ t: "unit", v: s.slice(st, pos).join("") });
     } else if (isalpha(c)) {
       const word = readWord();
-      if (word === "sqrt" && peek() === "(") out.push({ t: "sqrt", rad: group(), deg: null });
+      if (word === "if" && peek() === "(") out.push(casesGroup());
+      else if (word === "sqrt" && peek() === "(") out.push({ t: "sqrt", rad: group(), deg: null });
       else {
         out.push(...letters(word));
         if (peek() === "(") out.push({ t: "paren", in: group() });
@@ -3942,7 +4015,7 @@ function textToNodes(text) {
       if (["==", "<=", ">=", "!=", ":="].includes(two)) {
         items.push({ t: "char", v: { "<=": "≤", ">=": "≥", "!=": "≠", ":=": "=" }[two] || two });
         pos += 2; last = [];
-      } else if ("+-=<>,≤≥≠[]".includes(c)) { items.push({ t: "char", v: c }); pos++; last = []; }
+      } else if ("+-=<>,≤≥≠[]∧∨¬".includes(c)) { items.push({ t: "char", v: c }); pos++; last = []; }
       else if (c === "*" || c === "·") { items.push({ t: "char", v: "·" }); pos++; last = []; }
       else if (c === "/") {
         pos++;
@@ -3953,6 +4026,9 @@ function textToNodes(text) {
         items.push(frac);
         last = [frac];
       } else {
+        const st = pos, logic = isalpha(c) ? { and: "∧", or: "∨", not: "¬" }[readWord()] : null;
+        if (logic) { items.push({ t: "char", v: logic }); last = []; continue; }
+        pos = st;
         const op = operand();
         items.push(...op);
         last = [...last, ...op];
@@ -3965,7 +4041,7 @@ function textToNodes(text) {
 }
 function wrapText(nodes) {
   const txt = nodesToText(nodes);
-  const simple = nodes.length > 0 && nodes.every(n => ["unit", "sup", "sub", "paren", "sqrt"].includes(n.t)
+  const simple = nodes.length > 0 && nodes.every(n => ["unit", "sup", "sub", "paren", "sqrt", "cases"].includes(n.t)
     || (n.t === "char" && (isalnum(n.v) || n.v === ".")));
   return simple ? txt : `(${txt})`;
 }
@@ -3977,6 +4053,8 @@ function nodesToText(nodes) {
       if (["=", ":=", "==", "+", "-", "<", ">", "≤", "≥", "≠"].includes(v)) out.push(` ${v === ":=" ? "=" : v} `);
       else if (v === "·" || v === "*") out.push("*");
       else if (v === ",") out.push(", ");
+      else if (v === "∧" || v === "∨") out.push(v === "∧" ? " and " : " or ");
+      else if (v === "¬") out.push(" not ");
       else out.push(v);
     } else if (n.t === "unit") out.push("'" + n.v);
     else if (n.t === "frac") out.push(`${wrapText(n.num)}/${wrapText(n.den)}`);
@@ -3984,6 +4062,10 @@ function nodesToText(nodes) {
     else if (n.t === "sub") { const t = nodesToText(n.sub); out.push("_" + (isalnum(t) ? t : `{${t}}`)); }
     else if (n.t === "sqrt") out.push(`sqrt(${nodesToText(n.rad)})`);
     else if (n.t === "paren") out.push(`(${nodesToText(n.in)})`);
+    else if (n.t === "cases") {
+      if (n.rows.some((r, i) => !r.v.length || (!r.c.length && (!i || i < n.rows.length - 1)))) throw new ParseErr("the piecewise definition isn't complete yet");
+      out.push(`if(${n.rows.map(r => (r.c.length ? nodesToText(r.c) + ", " : "") + nodesToText(r.v)).join(", ")})`);
+    }
     else throw new ParseErr("sums and integrals can't be edited as text yet");
   }
   return out.join("").trim();
@@ -4139,7 +4221,7 @@ const TEXT_STYLES = {
   small:    { label: "Small",     size: 10, bold: false, color: "text" },
 };
 const OP_DISPLAY = { ":=": "=", "==": "=" };
-const OPERATORS = new Set(["+", "-", "·", ":=", "=", "==", "<", ">", "≤", "≥", "≠", ","]);
+const OPERATORS = new Set(["+", "-", "·", ":=", "=", "==", "<", ">", "≤", "≥", "≠", ",", "∧", "∨"]);
 const DOT_ABOVE = "̇";
 // Plot styles (same tables as the desktop app)
 const SERIES_COLORS = [[0.30,0.72,0.98],[0.98,0.55,0.25],[0.42,0.88,0.52],[0.92,0.42,0.78],[0.98,0.85,0.30]];
@@ -4218,6 +4300,7 @@ function mkNode(n) {
   for (const k of ["num", "den", "exp", "sub", "rad", "in", "low", "up", "body", "var"])
     if (Array.isArray(n[k])) o[k] = mkSeq(n[k]);
   o.deg = Array.isArray(n.deg) ? mkSeq(n.deg) : null;
+  if (n.t === "cases") o.rows = n.rows.map(r => ({ v: mkSeq(r.v), c: mkSeq(r.c) }));
   return o;
 }
 const height = s => s.a + s.d;
@@ -4235,6 +4318,9 @@ function dotGeom(lay, scale, italic) {
 const UNIT_GAP = 2.5;
 function measureSeq(seq, scale = 1) {
   seq.scale = scale;
+  if (!seq.items.length && seq.ph) {   // an empty slot that shows a word ("otherwise")
+    const l = mkLayout(seq.ph, scale); seq.w = l.width; seq.a = l.asc; seq.d = l.desc; return;
+  }
   if (!seq.items.length) { seq.w = 13 * scale; seq.a = 11 * scale; seq.d = 4 * scale; return; }
   let w = 0, a = 10 * scale, d = 3 * scale;
   seq.items.forEach((it, i) => {
@@ -4362,12 +4448,31 @@ function measureNode(n, scale, prev) {
       n.a = Math.max(n.body.a, dl.asc, n.var.a, axis + half + n.up.a);
       n.d = Math.max(n.body.d, dl.desc, n.var.d, half - axis + n.low.d); break;
     }
+    case "cases": {   // { value  if condition, one row under the other, centred on the math axis
+      const gap = 6 * scale, last = n.rows.length - 1;
+      n._ifW = mkLayout("if ", scale).width;
+      n._vW = 0; let cW = 0, H = gap * last;
+      n.rows.forEach((r, i) => {
+        r.c.ph = i === last && !r.c.items.length ? "otherwise" : null;
+        measureSeq(r.v, scale); measureSeq(r.c, scale);
+        r.a = Math.max(r.v.a, r.c.a); r.d = Math.max(r.v.d, r.c.d); H += r.a + r.d;
+        n._vW = Math.max(n._vW, r.v.w); cW = Math.max(cW, r.c.w + (r.c.ph ? 0 : n._ifW));
+      });
+      n._cX = 14 * scale + n._vW + 16 * scale;
+      n.w = n._cX + cW + 4 * scale;
+      n.a = H / 2 + 5 * scale + 2 * scale; n.d = Math.max(0, H / 2 - 5 * scale + 2 * scale); break;
+    }
     default: n.w = n.a = n.d = 0;
   }
 }
 
 function drawSeq(ctx, seq, x, base, th) {
   seq.absX = x; seq.absY = base - seq.a; seq.caret = [x];
+  if (!seq.items.length && seq.ph) {
+    const l = mkLayout(seq.ph, seq.scale);
+    ctx.fillStyle = rgb(th.text); showLayout(ctx, l, seq.ph, x, base - l.asc);
+    return;
+  }
   if (!seq.items.length) {
     ctx.save();
     ctx.fillStyle = rgb(th.placeholder_fill); ctx.strokeStyle = rgb(th.placeholder_border);
@@ -4490,6 +4595,29 @@ function drawNode(ctx, n, x, base, scale, th, prev) {
       const dl = mkLayout(" d", scale, true), dx = bx + n.body.w;
       ctx.fillStyle = rgb(th.operator); showLayout(ctx, dl, " d", dx, base - dl.asc);
       drawSeq(ctx, n.var, dx + dl.width, base, th); break;
+    }
+    case "cases": {
+      const top = base - n.a + scale, bot = base + n.d - scale, mid = (top + bot) / 2;
+      const r = Math.min(4 * scale, (bot - top) / 4), bx = x + 7 * scale;
+      stroke(ctx, rgb(th.text), Math.max(1.3, 1.5 * scale), () => {
+        ctx.moveTo(bx + r, top); ctx.quadraticCurveTo(bx, top, bx, top + r); ctx.lineTo(bx, mid - r);
+        ctx.quadraticCurveTo(bx, mid, bx - r, mid); ctx.quadraticCurveTo(bx, mid, bx, mid + r);
+        ctx.lineTo(bx, bot - r); ctx.quadraticCurveTo(bx, bot, bx + r, bot);
+      });
+      let y = base - n.a + 2 * scale;
+      for (const row of n.rows) {
+        const b = y + row.a;
+        drawSeq(ctx, row.v, x + 14 * scale, b, th);
+        let cx = x + n._cX;
+        if (!row.c.ph) {
+          const l = mkLayout("if ", scale);
+          ctx.fillStyle = rgb(th.operator); showLayout(ctx, l, "if ", cx, b - l.asc);
+          cx += n._ifW;
+        }
+        drawSeq(ctx, row.c, cx, b, th);
+        y = b + row.d + 6 * scale;
+      }
+      break;
     }
   }
 }
@@ -5145,6 +5273,7 @@ function slotsOf(n) {
     case "paren": return [n.in];
     case "sum": return [n.low, n.up, n.body];
     case "int": return [n.low, n.up, n.body, n.var];
+    case "cases": return n.rows.flatMap(r => [r.v, r.c]);
     default: return [];
   }
 }
@@ -5164,6 +5293,7 @@ function newNode(t, extra = {}) {
     case "paren": n.in = emptySeq(); break;
     case "sum": n.low = emptySeq(); n.up = emptySeq(); n.body = emptySeq(); break;
     case "int": n.low = emptySeq(); n.up = emptySeq(); n.body = emptySeq(); n.var = emptySeq(); break;
+    case "cases": n.rows = [0, 1].map(() => ({ v: emptySeq(), c: emptySeq() })); break;
   }
   for (const s of slotsOf(n)) linkSeq(s, n);
   return n;
@@ -5179,6 +5309,7 @@ function nodeToAst(n) {
     case "paren": return { t: "paren", in: seqToAst(n.in) };
     case "sum": return { t: "sum", low: seqToAst(n.low), up: seqToAst(n.up), body: seqToAst(n.body) };
     case "int": return { t: "int", low: seqToAst(n.low), up: seqToAst(n.up), body: seqToAst(n.body), var: seqToAst(n.var) };
+    case "cases": return { t: "cases", rows: n.rows.map(r => ({ v: seqToAst(r.v), c: seqToAst(r.c) })) };
   }
   return { t: "char", v: "?" };
 }
@@ -5189,6 +5320,7 @@ function copyUnitFlags(seq, ast) {   // known/unknown unit colouring comes from 
     if (!a || a.t !== n.t) return;
     if (n.t === "unit") n.k = a.k;
     for (const k of SLOT_KEYS) if (n[k] && a[k]) copyUnitFlags(n[k], a[k]);
+    if (n.t === "cases") n.rows.forEach((r, j) => { if (a.rows[j]) { copyUnitFlags(r.v, a.rows[j].v); copyUnitFlags(r.c, a.rows[j].c); } });
   });
 }
 const isLetterTok = v => [...v].length === 1 && /^\p{L}$/u.test(v);
@@ -5235,7 +5367,8 @@ function commitUnit() {   // ohm -> Ω, degC -> °C …; an empty unit is remove
 }
 function trailingWord() {
   const e = mathEd; let start = e.idx; const chars = [];
-  while (start > 0) {
+  const stop = e.wordBreak && e.wordBreak.seq === e.seq && e.wordBreak.idx <= start ? e.wordBreak.idx : 0;
+  while (start > stop) {
     const n = e.seq.items[start - 1];
     if (n.t === "char" && isLetterTok(n.v) && !tokHasDot(n.v)) { chars.unshift(n.v); start--; } else break;
   }
@@ -5245,6 +5378,19 @@ function tryConvertWord() {   // sqrt, root, sum, int and Greek names become sym
   const e = mathEd, [start, word] = trailingWord();
   if (!word) return false;
   const cut = () => { e.seq.items.splice(start, e.idx - start); e.idx = start; };
+  if (inCondition(e.seq)) {
+    const op = { and: "∧", or: "∨", not: "¬" }[word];
+    if (op) { cut(); insChar(op); return "op"; }
+    const whole = condRow(e.seq) && start === 0 && e.idx === e.seq.items.length;
+    if (whole && ["if", "else", "otherwise"].includes(word)) { cut(); return true; }   // "if" is drawn already; empty = otherwise
+  }
+  if (word === "if") {
+    cut();
+    const p = e.seq.parentNode, row = p && p.t === "cases" ? p.rows.find(r => r.v === e.seq) : null;
+    if (row && start > 0) { e.seq = row.c; e.idx = row.c.items.length; }   // "x^2 if": on to this row's condition
+    else insCases();
+    return true;
+  }
   if (word === "sqrt") { cut(); insSqrt(); return true; }
   if (word === "root") { cut(); insRoot(); return true; }
   if (word === "sum") { cut(); insSum(); return true; }
@@ -5303,6 +5449,48 @@ function insSum() {
   for (const v of ["k", "=", "1"]) { const c = newNode("char", { v }); c.parentSeq = n.low; n.low.items.push(c); }
   placeNode(n, n.up);
 }
+function insCases() {   // piecewise definition: { value if condition
+  const n = newNode("cases"); placeNode(n, n.rows[0].v);
+  msg("Piecewise: Tab goes to the next field, Shift+Enter adds a case; leave the last condition empty for “otherwise”");
+}
+function condRow(seq) {   // the row whose condition this sequence is
+  const p = seq && seq.parentNode;
+  return p && p.t === "cases" ? p.rows.find(r => r.c === seq) || null : null;
+}
+function inCondition(seq) {   // somewhere inside a condition (the lower limit of a sum there keeps its own '=')
+  for (; seq && seq.parentNode; seq = seq.parentNode.parentSeq) {
+    const p = seq.parentNode;
+    if (p.t === "cases") return !!condRow(seq);
+    if ((p.t === "sum" || p.t === "int") && seq === p.low) return false;
+  }
+  return false;
+}
+function stepOutToCondition() {   // a comparison leaves powers and fractions, but not brackets or the condition
+  const e = mathEd;
+  while (!condRow(e.seq) && e.seq.parentNode.t !== "paren") {
+    const p = e.seq.parentNode;
+    e.idx = p.parentSeq.items.indexOf(p) + 1; e.seq = p.parentSeq;
+  }
+}
+function addCase() {   // Shift+Enter: a new row under this one (above an "otherwise" row)
+  const e = mathEd;
+  let seq = e.seq;
+  while (seq.parentNode && seq.parentNode.t !== "cases") seq = seq.parentNode.parentSeq;
+  let n = seq.parentNode;
+  if (!n) {   // beside a piecewise block: add to it
+    n = [e.seq.items[e.idx - 1], e.seq.items[e.idx]].find(x => x && x.t === "cases");
+    if (!n) return false;
+    seq = n.rows[n.rows.length - 1].c;
+  }
+  let i = n.rows.findIndex(r => r.v === seq || r.c === seq);
+  const cur = n.rows[i];
+  if (!(i === n.rows.length - 1 && !cur.c.items.length && cur.v.items.length)) i++;
+  const row = { v: emptySeq(), c: emptySeq() };
+  row.v.parentNode = row.c.parentNode = n;
+  n.rows.splice(i, 0, row);
+  e.seq = row.v; e.idx = 0;
+  return true;
+}
 function insInt() {
   const n = newNode("int");
   const c = newNode("char", { v: "x" }); c.parentSeq = n.var; n.var.items.push(c);
@@ -5355,6 +5543,10 @@ function moveVert(up) {
   const e = mathEd; let seq = e.seq;
   while (seq && seq.parentNode) {
     const p = seq.parentNode;
+    if (p.t === "cases") {
+      const i = p.rows.findIndex(r => r.v === seq || r.c === seq), to = p.rows[i + (up ? -1 : 1)];
+      if (to) { e.seq = p.rows[i].v === seq ? to.v : to.c; e.idx = Math.min(e.idx, e.seq.items.length); return; }
+    }
     const from = p.t === "frac" ? (up ? p.den : p.num) : (p.t === "sum" || p.t === "int") ? (up ? p.low : p.up) : null;
     const to = p.t === "frac" ? (up ? p.num : p.den) : (p.t === "sum" || p.t === "int") ? (up ? p.up : p.low) : null;
     if (from && seq === from) { e.seq = to; e.idx = Math.min(e.idx, to.items.length); return; }
@@ -5382,6 +5574,11 @@ function backspace() {
       ps.items.splice(pi, 1, ...num); num.forEach(n => n.parentSeq = ps);
       e.seq = ps; e.idx = pi + num.length;
     } else if (allEmpty(p)) { ps.items.splice(pi, 1); e.seq = ps; e.idx = pi; }
+    else if (p.t === "cases" && p.rows.some(r => r.v === e.seq && !r.v.items.length && !r.c.items.length)) {   // an empty row goes away
+      const i = p.rows.findIndex(r => r.v === e.seq);
+      p.rows.splice(i, 1);
+      e.seq = i ? p.rows[i - 1].c : p.rows[0].v; e.idx = i ? e.seq.items.length : 0;
+    }
     else { moveLeft(); return "move"; }
   } else return "move";
   return "edit";
@@ -5442,9 +5639,15 @@ function mathKey(ev) {
     case "ArrowDown": moveVert(false); return "move";
     case "Home": e.seq = e.root; e.idx = 0; return "move";
     case "End": e.seq = e.root; e.idx = e.root.items.length; return "move";
-    case "Tab": case " ": if (!tryConvertWord()) { stepOutSlot(); return "move"; } return "edit";
+    case " ":   // in a condition the first Space only ends the word (x > a and x < b); a second one moves on
+      if (e.idx && inCondition(e.seq) && (condRow(e.seq) || e.seq.parentNode.t === "paren")) {
+        const again = e.wordBreak && e.wordBreak.seq === e.seq && e.wordBreak.idx === e.idx;
+        if (tryConvertWord()) { e.wordBreak = { seq: e.seq, idx: e.idx }; return "edit"; }
+        if (!again) { e.wordBreak = { seq: e.seq, idx: e.idx }; return "move"; }
+      } // falls through
+    case "Tab": if (!tryConvertWord()) { stepOutSlot(); return "move"; } return "edit";
     case "Escape": tryConvertWord(); finishMathEdit(); return "done";
-    case "Enter": tryConvertWord(); mathEnter(); return "done";
+    case "Enter": tryConvertWord(); if (ev.shiftKey && addCase()) return "edit"; mathEnter(); return "done";
     case "Backspace": return backspace();
     case "Delete": return forwardDelete();
   }
@@ -5457,7 +5660,7 @@ function mathKey(ev) {
   if (ch === "^") { tryConvertWord(); insSuperscript(); return "edit"; }
   if (ch === "_") { tryConvertWord(); insSubscript(); return "edit"; }
   if (ch === "\\") { tryConvertWord(); insSqrt(); return "edit"; }
-  if (ch === "(") { if (!tryConvertWord()) insParens(); return "edit"; }
+  if (ch === "(") { const conv = tryConvertWord(); if (!conv || conv === "op") insParens(); return "edit"; }
   if (ch === ")") {
     const conv = tryConvertWord(); let seq = e.seq;
     while (seq && seq.parentNode) {
@@ -5467,6 +5670,13 @@ function mathKey(ev) {
     return conv ? "edit" : "move";
   }
   if (ch === ":") { tryConvertWord(); stepOutToRoot(); insChar(":="); return "edit"; }
+  if ("<>=!≤≥≠".includes(ch) && inCondition(e.seq)) {   // comparisons stay in the condition; '=' there compares
+    tryConvertWord(); stepOutToCondition();
+    const prev = e.idx > 0 ? e.seq.items[e.idx - 1] : null;
+    const merge = ch === "=" && prev && prev.t === "char" ? { "<": "≤", ">": "≥", "!": "≠", "==": "==" }[prev.v] : null;
+    if (merge) prev.v = merge; else insChar(ch === "=" ? "==" : ch);
+    return "edit";
+  }
   if (ch === "=") {
     tryConvertWord(); stepOutToRoot();
     const prev = e.idx > 0 ? e.seq.items[e.idx - 1] : null;
@@ -7922,6 +8132,8 @@ const SYMBOL_SECTIONS = [
     ["√x", "Square root (\\ or sqrt)", () => withMath(insSqrt)], ["ⁿ√x", "N-th root (root)", () => withMath(insRoot)],
     ["( )", "Parentheses", () => withMath(insParens)], ["[ ]", "Vector [v1, v2, …]", () => withMath(insertVector)],
     ["∑", "Summation (sum)", () => withMath(insSum)], ["∫", "Definite integral (int)", () => withMath(insInt)],
+    ["{ if", "Piecewise definition / if (type if and Space)", () => withMath(insCases)],
+    ["{ +", "Add a case to the piecewise definition (Shift+Enter)", () => withMath(addCase)],
     ["ẋ", "Dot above (time derivative, ẋ, Q̇): dots the letter left of the cursor, or the next letter typed", () => withMath(insDotAccent)],
     ["Img", "Picture from a file (or paste one with Ctrl+V)", () => $("picFile").click()]]],
   ["Units  (type ' then the unit: 5'kW)", 4, [["m","metre"],["mm","millimetre"],["kg","kilogram"],["g","gram"],["s","second"],["min","minute"],
